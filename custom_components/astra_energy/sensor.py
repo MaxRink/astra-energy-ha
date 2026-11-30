@@ -475,12 +475,14 @@ class AstraEnergySensor(CoordinatorEntity[AstraEnergyCoordinator], SensorEntity)
         reading = self.reading
         serial = reading.raw_meter_id if reading else None
         # Every meter used to share one device name, so the second meter was
-        # indistinguishable in the device list.
+        # indistinguishable in the device list. The name comes from the meter id
+        # only: the provider serial is absent on recorder fallback readings, so
+        # using it would rename the device whenever the source changes.
         return {
             "identifiers": {(DOMAIN, self._meter_id)},
             "manufacturer": "Astra",
             "model": "Energy meter",
-            "name": f"Astra Energy Meter {serial or self._meter_id[-6:]}",
+            "name": f"Astra Energy Meter {self._meter_id[-6:]}",
             "serial_number": serial or self._meter_id,
         }
 

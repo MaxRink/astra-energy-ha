@@ -84,24 +84,18 @@ _SERVICE_SCHEMA = vol.Schema(
     }
 )
 
+
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Migrate an Astra Energy config entry to the current version."""
     _LOGGER.debug(
         "Migrating Astra Energy entry %s from version %s", entry.entry_id, entry.version
     )
-    if entry.version > CONFIG_ENTRY_VERSION:
-        # A newer release wrote this entry; rewriting it from an older one would
-        # discard options that release understands.
-        _LOGGER.error(
-            "Cannot migrate Astra Energy entry %s from version %s down to version %s",
-            entry.entry_id,
-            entry.version,
-            CONFIG_ENTRY_VERSION,
-        )
-        return False
+    # Home Assistant refuses a downgrade before calling this hook, so there is no
+    # "newer entry" case to handle here.
     if entry.version == 1:
         options = dict(entry.options)
-        if options.get(CONF_POLL_INTERVAL) == _LEGACY_DEFAULT_POLL_INTERVAL:
+        # Older builds could persist the interval as a string; accept both forms.
+        if str(options.get(CONF_POLL_INTERVAL)) == str(_LEGACY_DEFAULT_POLL_INTERVAL):
             options[CONF_POLL_INTERVAL] = DEFAULT_POLL_INTERVAL
         hass.config_entries.async_update_entry(
             entry, options=options, version=CONFIG_ENTRY_VERSION
@@ -210,10 +204,14 @@ async def _async_background_initial_refresh(coordinator: AstraEnergyCoordinator)
     try:
         await coordinator.async_refresh()
     except Exception:
-        coordinator.setup_state = "initial_refresh_failed"
         _LOGGER.exception("Astra Energy initial refresh failed")
+        coordinator.setup_state = "initial_refresh_failed"
     else:
-        coordinator.setup_state = "ready"
+        # async_refresh swallows UpdateFailed and ConfigEntryAuthFailed, so the
+        # outcome has to be read back instead of inferred from "no exception".
+        coordinator.setup_state = (
+            "ready" if coordinator.last_update_success else "initial_refresh_failed"
+        )
 
 
 async def _async_run_configured_backfill(hass: HomeAssistant, entry_id: str) -> None:

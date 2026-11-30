@@ -32,6 +32,16 @@ TO_REDACT = {
 }
 
 
+def _redacted_status(status: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return a coordinator status dict with any URL credentials removed."""
+    if not status:
+        return status
+    cleaned = dict(status)
+    if "url" in cleaned:
+        cleaned["url"] = redact_url_credentials(cleaned["url"])
+    return cleaned
+
+
 def _redacted_entry_section(entry: Any) -> dict[str, Any]:
     """Return the entry payload without credentials embedded in a URL."""
     data = dict(entry.data)
@@ -70,7 +80,7 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict:
         else None,
         "transient_failures": coordinator.transient_failures,
         "web_session_status": coordinator.web_session_status,
-        "browser_proxy_status": coordinator.browser_proxy_status,
+        "browser_proxy_status": _redacted_status(coordinator.browser_proxy_status),
         "meters": [
             {
                 "meter_id": reading.meter_id,

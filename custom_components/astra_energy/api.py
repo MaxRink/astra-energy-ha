@@ -74,7 +74,12 @@ def redact_url_credentials(value: str | None) -> str | None:
     """
     if not isinstance(value, str) or "@" not in value:
         return value
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        # A malformed URL (an unclosed IPv6 literal, for example) must not abort
+        # the diagnostics download.
+        return "**REDACTED**"
     if parsed.username is None and parsed.password is None:
         return value
     netloc = parsed.netloc.rsplit("@", 1)[-1]
@@ -85,7 +90,10 @@ def proxy_url_error(url: str, *, enabled: bool) -> str | None:
     """Return a translation key when the browser proxy URL cannot be used."""
     if not url:
         return "proxy_url_required" if enabled else None
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "proxy_url_invalid"
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return "proxy_url_invalid"
     return None
@@ -1514,7 +1522,7 @@ class AstraClient:
             return min(float(self._request_timeout), max(remaining, _MIN_ATTEMPT_SECONDS))
 
         for url in self._base_urls:
-            if last_error is not None and deadline - perf_counter() <= _MIN_ATTEMPT_SECONDS:
+            if last_error is not None and deadline - perf_counter() <= 0:
                 # The budget is spent; another endpoint would stack another
                 # timeout on top of an already slow cycle.
                 _LOGGER.debug(
@@ -1976,6 +1984,7 @@ class AstraClient:
         fetched = 0
         cache_changed = False
         failed_days: set[date] = set()
+        abort = asyncio.Event()
 
         async def fetch_day(day: date) -> tuple[date, dict[str, Any], dict[str, int]]:
             nonlocal cache_changed, cache_hits, fetched
@@ -1983,6 +1992,11 @@ class AstraClient:
             if cache_before_date is not None and day < cache_before_date and cache_key in payload_cache:
                 cache_hits += 1
                 return day, payload_cache[cache_key], {}
+            if abort.is_set():
+                # A rate limit or auth failure already failed this window, so do
+                # not start the remaining days against a throttling provider.
+                failed_days.add(day)
+                return day, {"data": []}, {"interval_fetch_aborted": 1}
             async with semaphore:
                 try:
                     data = await self._get_json(
@@ -1992,11 +2006,13 @@ class AstraClient:
                         s_datum=day.isoformat(),
                     )
                 except AstraAuthError:
+                    abort.set()
                     raise
                 except AstraRateLimitError:
                     # Do not keep pulling day after day while the provider is
                     # throttling us: the batch aborts and the caller skips the
                     # import instead of writing zero kilowatt hours.
+                    abort.set()
                     raise
                 except AstraApiError as err:
                     if cache_key in payload_cache:
@@ -2020,7 +2036,16 @@ class AstraClient:
                     cache_changed = True
                 return day, data, {}
 
-        payloads = await asyncio.gather(*(fetch_day(day) for day in days))
+        results = await asyncio.gather(
+            *(fetch_day(day) for day in days), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                # return_exceptions keeps a losing task's exception from becoming
+                # "never retrieved", and an auth or rate limit error has to reach
+                # the caller unchanged.
+                raise result
+        payloads = results
         if failed_days and len(failed_days) < len(days):
             # A day with no payload and no cache fallback contributes no
             # intervals, and importing the remaining days would leave a hole in

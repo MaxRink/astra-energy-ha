@@ -27,6 +27,7 @@ from .api import (
     _cost_gross,
     _round_or_none,
     monotonic_reading,
+    redact_url_credentials,
 )
 from .browser_proxy import (
     AstraBrowserProxyAuthError,
@@ -124,8 +125,13 @@ def _deferred_backoff_delay(failures: int) -> timedelta:
     return min(_DEFERRED_BACKOFF_MAX, _DEFERRED_BACKOFF_BASE * (2**exponent))
 
 
-def _transient_backoff_delay(failures: int) -> timedelta:
-    """Return a bounded, jittered retry delay for a transient provider failure.
+def _transient_backoff_seconds(failures: int) -> float:
+    """Return a bounded, jittered retry delay in seconds.
+
+    ``UpdateFailed.retry_after`` is documented and used as a number of seconds
+    (``int(loop.time()) + update_interval``), so returning a ``timedelta`` here
+    would raise inside HA's reschedule path and leave the coordinator without a
+    scheduled refresh.
 
     Without this a 30 second network blip waited for the next poll, which is an
     hour by default, while the deferred machinery below could never fire because
@@ -136,8 +142,7 @@ def _transient_backoff_delay(failures: int) -> timedelta:
         _TRANSIENT_BACKOFF_MAX,
         _TRANSIENT_BACKOFF_BASE * (2**exponent),
     )
-    jittered = delay * random.uniform(0.9, 1.1)
-    return max(delay * 0.8, min(delay * 1.2, jittered))
+    return (delay * random.uniform(0.9, 1.1)).total_seconds()
 
 
 class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]):
@@ -350,7 +355,7 @@ class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]
                 self._transient_failures += 1
                 raise UpdateFailed(
                     str(err),
-                    retry_after=_transient_backoff_delay(self._transient_failures),
+                    retry_after=_transient_backoff_seconds(self._transient_failures),
                 ) from err
             raise UpdateFailed(str(err)) from err
 
@@ -590,7 +595,9 @@ class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]
             "status": status,
             "checked_at": dt_util.utcnow().isoformat(),
             "message": message,
-            "url": url,
+            # A user-supplied proxy URL can carry basic credentials; the status
+            # dict is published verbatim by the diagnostics download.
+            "url": redact_url_credentials(url),
             "reading_count": reading_count,
         }
 
@@ -940,7 +947,9 @@ def _meter_id_from_entity_registry(hass: HomeAssistant) -> str | None:
     return meter_id or None
 
 
-def _statistic_id_for(hass: HomeAssistant, meter_id: str, channel: str) -> str:
+def _statistic_id_for(
+    hass: HomeAssistant, meter_id: str, channel: str, *, multi_meter: bool = False
+) -> str:
     """Return the statistic id of the entity that owns one meter channel.
 
     Recorder statistics attach to an entity by statistic id, so the id must be
@@ -948,14 +957,19 @@ def _statistic_id_for(hass: HomeAssistant, meter_id: str, channel: str) -> str:
     Entities created before the per-meter object id existed keep their original
     entity id, and an unregistered entity falls back to the historical name.
     """
+    fallback = f"sensor.{SENSOR_OBJECT_IDS[channel]}"
+    if multi_meter:
+        # With more than one meter the historical id belongs to the first one, so
+        # an unregistered second meter must not fall back onto it.
+        fallback = f"{fallback}_{meter_id[-6:]}"
     try:
         from homeassistant.helpers import entity_registry as er
     except ImportError:
-        return f"sensor.{SENSOR_OBJECT_IDS[channel]}"
+        return fallback
     entity_id = er.async_get(hass).async_get_entity_id(
         "sensor", DOMAIN, f"{DOMAIN}_{meter_id}_{channel}"
     )
-    return entity_id or f"sensor.{SENSOR_OBJECT_IDS[channel]}"
+    return entity_id or fallback
 
 
 def _recorder_fallback_reading_from_statistics(

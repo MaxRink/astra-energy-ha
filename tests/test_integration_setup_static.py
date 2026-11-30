@@ -170,8 +170,8 @@ def test_background_refresh_leaves_reauth_to_the_coordinator() -> None:
         for handler in node.handlers
     )
     assert "async_start_reauth" not in body
-    assert 'coordinator.setup_state = "ready"' in body
-    assert 'coordinator.setup_state = "initial_refresh_failed"' in body
+    assert "coordinator.last_update_success" in body
+    assert "initial_refresh_failed" in body
 
 
 def test_reauth_updates_existing_entry_and_handles_removed_entry() -> None:

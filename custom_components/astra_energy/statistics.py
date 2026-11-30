@@ -157,7 +157,15 @@ def _statistics_rows(
     max_hourly_delta: float | None = None,
     allow_reset: bool = False,
 ) -> list[dict]:
-    """Convert cumulative meter readings to recorder statistics rows."""
+    """Convert cumulative meter readings to recorder statistics rows.
+
+    A provider revision re-baselines ``state`` without adding to ``sum``, so the
+    next delta starts from the revised value. Because a monotonic sum cannot
+    shrink, the channel's ``sum`` over-counts by the revision magnitude. That is
+    the same trade-off Home Assistant makes for a ``total_increasing`` sensor
+    whose counter resets, and the plausibility guard limits how large a revision
+    can be.
+    """
     rows_by_start = {}
     previous_total: float | None = state_start
     previous_timestamp: datetime | None = None
@@ -197,6 +205,10 @@ def _statistics_rows(
                     # elapsed time is a provider glitch or a replaced meter, not
                     # a late revision, so keep the established baseline.
                     skipped_rollback += 1
+                    # Move the baseline anyway: leaving it at the stale higher
+                    # value would reject every later reading as well.
+                    previous_total = total
+                    previous_timestamp = timestamp
                     continue
                 else:
                     # The provider revised a cumulative counter downwards; Astra
