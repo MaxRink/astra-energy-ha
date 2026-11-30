@@ -36,7 +36,11 @@ checklist.
 - [x] `runtime-data`: coordinator is stored in `ConfigEntry.runtime_data`.
 - [x] `test-before-configure`: config flow validates credentials with the
   Android API before creating entries.
-- [x] `test-before-setup`: first refresh validates setup.
+- [ ] `test-before-setup`: not implemented by design. Astra answers slowly and
+  intermittently returns an empty HTML body while its session recovers, so
+  `async_setup_entry` returns after platform setup and the first fetch runs as a
+  background task. Entities load as unavailable until that fetch succeeds, and
+  `setup_state` in the diagnostics payload reports whether it did.
 - [x] `unique-config-entry`: username is used as config-flow unique ID.
 
 ## Silver

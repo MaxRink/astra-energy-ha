@@ -26,6 +26,7 @@ from .const import (
     CONF_RUN_IN_BACKGROUND,
     CONF_SMOOTH_INTERVAL_ANOMALIES,
     CONF_SMOOTHING_LOOKAROUND_DAYS,
+    CONFIG_ENTRY_VERSION,
     DEFAULT_BACKFILL_DAYS,
     DEFAULT_BASE_URL,
     DEFAULT_HISTORY_GRANULARITY,
@@ -83,14 +84,34 @@ _SERVICE_SCHEMA = vol.Schema(
     }
 )
 
-def _normalize_entry_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Move old default options to current safer defaults."""
-    if entry.options.get(CONF_POLL_INTERVAL) != _LEGACY_DEFAULT_POLL_INTERVAL:
-        return
-    hass.config_entries.async_update_entry(
-        entry,
-        options={**entry.options, CONF_POLL_INTERVAL: DEFAULT_POLL_INTERVAL},
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate an Astra Energy config entry to the current version."""
+    _LOGGER.debug(
+        "Migrating Astra Energy entry %s from version %s", entry.entry_id, entry.version
     )
+    if entry.version > CONFIG_ENTRY_VERSION:
+        # A newer release wrote this entry; rewriting it from an older one would
+        # discard options that release understands.
+        _LOGGER.error(
+            "Cannot migrate Astra Energy entry %s from version %s down to version %s",
+            entry.entry_id,
+            entry.version,
+            CONFIG_ENTRY_VERSION,
+        )
+        return False
+    if entry.version == 1:
+        options = dict(entry.options)
+        if options.get(CONF_POLL_INTERVAL) == _LEGACY_DEFAULT_POLL_INTERVAL:
+            options[CONF_POLL_INTERVAL] = DEFAULT_POLL_INTERVAL
+        hass.config_entries.async_update_entry(
+            entry, options=options, version=CONFIG_ENTRY_VERSION
+        )
+        _LOGGER.info(
+            "Migrated Astra Energy entry %s to version %s",
+            entry.entry_id,
+            CONFIG_ENTRY_VERSION,
+        )
+    return True
 
 
 async def _async_backfill_history(
@@ -180,14 +201,19 @@ async def _async_backfill_one(
 
 
 async def _async_background_initial_refresh(coordinator: AstraEnergyCoordinator) -> None:
-    """Run an initial refresh task and turn authentication failures into reauth."""
+    """Run the initial refresh off the setup path and record how it ended.
+
+    ``DataUpdateCoordinator.async_refresh`` already swallows
+    ``ConfigEntryAuthFailed`` and starts reauthentication itself, so this task
+    only has to remember the outcome for the diagnostics payload.
+    """
     try:
         await coordinator.async_refresh()
-    except ConfigEntryAuthFailed as err:
-        coordinator.config_entry.async_start_reauth(coordinator.hass)
-        _LOGGER.warning("Astra Energy initial refresh requires reauthentication: %s", err)
     except Exception:
+        coordinator.setup_state = "initial_refresh_failed"
         _LOGGER.exception("Astra Energy initial refresh failed")
+    else:
+        coordinator.setup_state = "ready"
 
 
 async def _async_run_configured_backfill(hass: HomeAssistant, entry_id: str) -> None:
@@ -223,7 +249,6 @@ async def _async_run_configured_backfill(hass: HomeAssistant, entry_id: str) -> 
 
 async def async_setup_entry(hass: HomeAssistant, entry: AstraEnergyConfigEntry) -> bool:
     """Set up Astra Energy from a config entry."""
-    _normalize_entry_options(hass, entry)
     username = str(entry.data.get(CONF_USERNAME) or "").strip()
     password = entry.data.get(CONF_PASSWORD)
     if not username or not isinstance(password, str) or not password:

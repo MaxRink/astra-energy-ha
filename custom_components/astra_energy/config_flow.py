@@ -10,7 +10,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import AstraApiError, AstraAuthError, AstraClient
+from .api import AstraApiError, AstraAuthError, AstraClient, proxy_url_error
 from .const import (
     CONF_ANOMALY_REDISTRIBUTION_WINDOW,
     CONF_BACKFILL_DAYS,
@@ -34,6 +34,7 @@ from .const import (
     CONF_WEB_FALLBACK_ENABLED,
     CONF_WEB_GRAPH_TOTAL_ID,
     CONF_WEB_SESSION_ID,
+    CONFIG_ENTRY_VERSION,
     DEFAULT_ANOMALY_REDISTRIBUTION_WINDOW,
     DEFAULT_BACKFILL_DAYS,
     DEFAULT_BASE_URL,
@@ -288,7 +289,7 @@ def _options_from_input(user_input: dict[str, Any]) -> dict[str, Any]:
 class AstraEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle an Astra Energy config flow."""
 
-    VERSION = 1
+    VERSION = CONFIG_ENTRY_VERSION
 
     async def async_step_user(
         self,
@@ -466,10 +467,23 @@ class AstraEnergyOptionsFlow(config_entries.OptionsFlowWithReload):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Manage options."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(title="", data=_options_from_input(user_input))
+            url_error = proxy_url_error(
+                str(user_input.get(CONF_BROWSER_PROXY_URL) or "").strip(),
+                enabled=bool(
+                    user_input.get(CONF_BROWSER_PROXY_ENABLED, DEFAULT_BROWSER_PROXY_ENABLED)
+                ),
+            )
+            if url_error is None:
+                return self.async_create_entry(title="", data=_options_from_input(user_input))
+            errors[CONF_BROWSER_PROXY_URL] = url_error
 
+        defaults = dict(self._config_entry.options)
+        if user_input is not None:
+            defaults = defaults | dict(user_input)
         return self.async_show_form(
             step_id="init",
-            data_schema=_options_schema(dict(self._config_entry.options)),
+            data_schema=_options_schema(defaults),
+            errors=errors,
         )
