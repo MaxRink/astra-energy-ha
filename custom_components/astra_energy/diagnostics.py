@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 
-from .const import CONF_BROWSER_PROXY_TOKEN, CONF_WEB_COOKIE, CONF_WEB_SESSION_ID, DOMAIN
+from .api import redact_url_credentials
+from .const import (
+    CONF_BROWSER_PROXY_TOKEN,
+    CONF_BROWSER_PROXY_URL,
+    CONF_WEB_COOKIE,
+    CONF_WEB_SESSION_ID,
+    DOMAIN,
+)
 
 TO_REDACT = {
     CONF_PASSWORD,
@@ -23,14 +32,30 @@ TO_REDACT = {
 }
 
 
+def _redacted_entry_section(entry: Any) -> dict[str, Any]:
+    """Return the entry payload without credentials embedded in a URL."""
+    data = dict(entry.data)
+    options = dict(entry.options)
+    for payload in (data, options):
+        if CONF_BROWSER_PROXY_URL in payload:
+            payload[CONF_BROWSER_PROXY_URL] = redact_url_credentials(
+                payload[CONF_BROWSER_PROXY_URL]
+            )
+    return {
+        "version": entry.version,
+        "minor_version": entry.minor_version,
+        "data": data,
+        "options": options,
+    }
+
+
 async def async_get_config_entry_diagnostics(hass, entry) -> dict:
     """Return diagnostics with sensitive fields redacted."""
     coordinator = entry.runtime_data
+    deferred_backoff_until = coordinator.deferred_backoff_until
     data = {
-        "entry": {
-            "data": dict(entry.data),
-            "options": dict(entry.options),
-        },
+        "entry": _redacted_entry_section(entry),
+        "setup_state": coordinator.setup_state,
         "last_update_success": coordinator.last_update_success,
         "last_error": coordinator.last_error,
         "api_status": coordinator.api_status,
@@ -39,10 +64,11 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict:
         "last_successful_at": coordinator.last_successful_at.isoformat()
         if coordinator.last_successful_at
         else None,
-        "deferred_failures": coordinator._deferred_failures,
-        "deferred_backoff_until": coordinator._deferred_backoff_until.isoformat()
-        if coordinator._deferred_backoff_until
+        "deferred_failures": coordinator.deferred_failures,
+        "deferred_backoff_until": deferred_backoff_until.isoformat()
+        if deferred_backoff_until
         else None,
+        "transient_failures": coordinator.transient_failures,
         "web_session_status": coordinator.web_session_status,
         "browser_proxy_status": coordinator.browser_proxy_status,
         "meters": [

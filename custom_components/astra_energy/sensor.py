@@ -400,7 +400,14 @@ class AstraEnergySensor(CoordinatorEntity[AstraEnergyCoordinator], SensorEntity)
         self._meter_id = meter_id
         self.entity_description = description
         self._attr_unique_id = f"{DOMAIN}_{meter_id}_{description.key}"
-        self._attr_suggested_object_id = SENSOR_OBJECT_IDS[description.key]
+        # A single meter keeps the historical object id so existing entity ids
+        # and statistic ids stay stable.  A second meter would otherwise share
+        # the same suggestion, so it gets a discriminator derived from its id.
+        if len(coordinator.data or {}) > 1:
+            suffix = meter_id[-6:]
+            self._attr_suggested_object_id = f"{SENSOR_OBJECT_IDS[description.key]}_{suffix}"
+        else:
+            self._attr_suggested_object_id = SENSOR_OBJECT_IDS[description.key]
 
     @property
     def reading(self) -> AstraMeterReading | None:
@@ -466,12 +473,15 @@ class AstraEnergySensor(CoordinatorEntity[AstraEnergyCoordinator], SensorEntity)
     def device_info(self):
         """Return device information."""
         reading = self.reading
+        serial = reading.raw_meter_id if reading else None
+        # Every meter used to share one device name, so the second meter was
+        # indistinguishable in the device list.
         return {
             "identifiers": {(DOMAIN, self._meter_id)},
             "manufacturer": "Astra",
             "model": "Energy meter",
-            "name": "Astra Energy Meter",
-            "serial_number": reading.raw_meter_id if reading else self._meter_id,
+            "name": f"Astra Energy Meter {serial or self._meter_id[-6:]}",
+            "serial_number": serial or self._meter_id,
         }
 
 
