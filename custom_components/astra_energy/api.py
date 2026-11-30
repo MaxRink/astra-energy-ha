@@ -13,6 +13,7 @@ from email.utils import parsedate_to_datetime
 from hashlib import md5
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from .const import (
@@ -35,6 +36,60 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 ASTRA_TIME_ZONE = ZoneInfo("Europe/Berlin")
+
+# One action can mint a timestamp over an extra POST and can fall back to a
+# second endpoint, so a per-request timeout alone let a single cycle spend
+# minutes in the transport.  Bound a whole action, not just one request.
+_ACTION_BUDGET_SECONDS = 45.0
+_MIN_ATTEMPT_SECONDS = 5.0
+_REQUEST_CONNECT_TIMEOUT = 10
+_REQUEST_SOCK_READ_TIMEOUT = 20
+
+
+def _transport_timeout(seconds: float) -> Any:
+    """Return one transport timeout bounded to ``seconds``.
+
+    Home Assistant always ships aiohttp, but this repository's test environment
+    does not install it.  Fall back to the scalar total timeout that aiohttp
+    also accepts so the client stays importable without the transport
+    dependency.
+    """
+    total = max(1.0, min(float(seconds), float(DEFAULT_REQUEST_TIMEOUT)))
+    try:
+        from aiohttp import ClientTimeout
+    except ModuleNotFoundError:  # pragma: no cover - test environment
+        return total
+    return ClientTimeout(
+        total=total,
+        connect=min(_REQUEST_CONNECT_TIMEOUT, total),
+        sock_read=min(_REQUEST_SOCK_READ_TIMEOUT, total),
+    )
+
+
+def redact_url_credentials(value: str | None) -> str | None:
+    """Return a URL without the ``user:password@`` part of its netloc.
+
+    The browser proxy URL is user provided and may carry HTTP basic
+    credentials, which must not appear in a diagnostics download.
+    """
+    if not isinstance(value, str) or "@" not in value:
+        return value
+    parsed = urlsplit(value)
+    if parsed.username is None and parsed.password is None:
+        return value
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def proxy_url_error(url: str, *, enabled: bool) -> str | None:
+    """Return a translation key when the browser proxy URL cannot be used."""
+    if not url:
+        return "proxy_url_required" if enabled else None
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return "proxy_url_invalid"
+    return None
+
 
 _SENSITIVE_TEXT_RE = re.compile(
     r"(?ix)"
@@ -1451,7 +1506,21 @@ class AstraClient:
     async def _post_action_unlocked(self, action: str, **params: str) -> str:  # pragma: no cover
         """POST one Android API action and verify Astra's MD5 response suffix."""
         last_error: AstraApiError | None = None
+        deadline = perf_counter() + _ACTION_BUDGET_SECONDS
+
+        def _attempt_timeout() -> float:
+            """Return the transport timeout left inside the action budget."""
+            remaining = deadline - perf_counter()
+            return min(float(self._request_timeout), max(remaining, _MIN_ATTEMPT_SECONDS))
+
         for url in self._base_urls:
+            if last_error is not None and deadline - perf_counter() <= _MIN_ATTEMPT_SECONDS:
+                # The budget is spent; another endpoint would stack another
+                # timeout on top of an already slow cycle.
+                _LOGGER.debug(
+                    "Astra action=%s stopped after exhausting the request budget", action
+                )
+                break
             try:
                 timestamp = await self._post_raw_at_url(
                     url,
@@ -1460,6 +1529,7 @@ class AstraClient:
                         "s_ts": "",
                         "s_cs": _checksum("get_ts", ""),
                     },
+                    timeout=_attempt_timeout(),
                 )
                 payload = {
                     "s_action": action,
@@ -1467,7 +1537,7 @@ class AstraClient:
                     "s_cs": _checksum(action, timestamp),
                     **params,
                 }
-                return await self._post_raw_at_url(url, payload)
+                return await self._post_raw_at_url(url, payload, timeout=_attempt_timeout())
             except AstraAuthError:
                 self._authenticated = False
                 raise
@@ -1488,16 +1558,19 @@ class AstraClient:
         raise AstraApiError("No Astra mobile endpoints configured")
 
     async def _post_raw_at_url(
-        self, url: str, payload: dict[str, str]
+        self, url: str, payload: dict[str, str], timeout: float | None = None
     ) -> str:  # pragma: no cover
         """POST form data to one endpoint and return the checksum-verified payload."""
         payload = {**payload, "s_dv": "1"}
+        request_timeout = _transport_timeout(
+            self._request_timeout if timeout is None else timeout
+        )
         try:
             async with self._session.post(
                 url,
                 data=payload,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
-                timeout=self._request_timeout,
+                timeout=request_timeout,
             ) as response:
                 read = getattr(response, "read", None)
                 if callable(read):
@@ -1540,6 +1613,9 @@ class AstraClient:
         """Authenticate through the Android JSON endpoint."""
         self._login_overview = None
         self._overview_metrics_cache = None
+        # A new session can return different aggregates; keeping one cache and
+        # dropping the other mixed data from two sessions in one snapshot.
+        self._monthly_metrics_cache.clear()
         payload = await self._post_action(
             "auth_login",
             s_sid=self._sid,
@@ -1899,6 +1975,7 @@ class AstraClient:
         cache_hits = 0
         fetched = 0
         cache_changed = False
+        failed_days: set[date] = set()
 
         async def fetch_day(day: date) -> tuple[date, dict[str, Any], dict[str, int]]:
             nonlocal cache_changed, cache_hits, fetched
@@ -1916,6 +1993,11 @@ class AstraClient:
                     )
                 except AstraAuthError:
                     raise
+                except AstraRateLimitError:
+                    # Do not keep pulling day after day while the provider is
+                    # throttling us: the batch aborts and the caller skips the
+                    # import instead of writing zero kilowatt hours.
+                    raise
                 except AstraApiError as err:
                     if cache_key in payload_cache:
                         cache_hits += 1
@@ -1930,6 +2012,7 @@ class AstraClient:
                         day.isoformat(),
                         err,
                     )
+                    failed_days.add(day)
                     return day, {"data": []}, {"interval_fetch_failed": 1}
                 fetched += 1
                 if payload_cache.get(cache_key) != data:
@@ -1938,6 +2021,16 @@ class AstraClient:
                 return day, data, {}
 
         payloads = await asyncio.gather(*(fetch_day(day) for day in days))
+        if failed_days and len(failed_days) < len(days):
+            # A day with no payload and no cache fallback contributes no
+            # intervals, and importing the remaining days would leave a hole in
+            # a cumulative series that the importer then attributes to the
+            # wrong hour. Fail the whole window instead; a fully failed window
+            # still returns nothing so the caller imports no rows at all.
+            raise AstraDeferredDataError(
+                "interval history incomplete for "
+                + ",".join(sorted(day.isoformat() for day in failed_days))
+            )
         raw_points = []
         invalid_hours: set[datetime] = set()
         anomaly_report: dict[str, int] = {}

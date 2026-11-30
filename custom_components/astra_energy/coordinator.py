@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
@@ -88,6 +89,8 @@ _MAX_TIMESTAMPED_RECOVERY_AGE = timedelta(days=14)
 _MAX_TIMESTAMPED_RECOVERY_FUTURE_SKEW = timedelta(minutes=5)
 _DEFERRED_BACKOFF_BASE = timedelta(minutes=5)
 _DEFERRED_BACKOFF_MAX = timedelta(hours=1)
+_TRANSIENT_BACKOFF_BASE = timedelta(minutes=5)
+_TRANSIENT_BACKOFF_MAX = timedelta(hours=1)
 
 
 def _api_status_for_error(err: AstraApiError) -> str:
@@ -121,6 +124,22 @@ def _deferred_backoff_delay(failures: int) -> timedelta:
     return min(_DEFERRED_BACKOFF_MAX, _DEFERRED_BACKOFF_BASE * (2**exponent))
 
 
+def _transient_backoff_delay(failures: int) -> timedelta:
+    """Return a bounded, jittered retry delay for a transient provider failure.
+
+    Without this a 30 second network blip waited for the next poll, which is an
+    hour by default, while the deferred machinery below could never fire because
+    its window is shorter than the poll interval.
+    """
+    exponent = max(0, min(failures - 1, 5))
+    delay = min(
+        _TRANSIENT_BACKOFF_MAX,
+        _TRANSIENT_BACKOFF_BASE * (2**exponent),
+    )
+    jittered = delay * random.uniform(0.9, 1.1)
+    return max(delay * 0.8, min(delay * 1.2, jittered))
+
+
 class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]):
     """Fetch and normalize Astra meter readings."""
 
@@ -142,6 +161,10 @@ class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]
             update_interval=update_interval,
             # Diagnostics must publish even when fallback values are unchanged.
             # The source/status fields are meaningful coordinator state.
+            # Deliberate: the diagnostic sensors read coordinator attributes
+            # (browser proxy status, web session status) that can change while
+            # the meter payload stays identical, and Home Assistant skips the
+            # listener update when only the data is compared.
             always_update=True,
         )
         self.config_entry = entry
@@ -174,6 +197,7 @@ class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]
         self.response_class = "unknown"
         self._deferred_failures = 0
         self._deferred_backoff_until: datetime | None = None
+        self._transient_failures = 0
         self.web_session_status: dict[str, str | int | None] = {
             "status": "disabled",
             "checked_at": None,
@@ -192,6 +216,24 @@ class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]
         self._recorder_baselines_loaded = False
         self._last_mobile_success_at = None
         self._backfill_lock = asyncio.Lock()
+        # Platform setup returns before the first provider fetch, so the entry
+        # cannot use "setup returned" as a health signal.
+        self.setup_state = "initial_refresh_pending"
+
+    @property
+    def deferred_failures(self) -> int:
+        """Return the number of consecutive deferred provider responses."""
+        return self._deferred_failures
+
+    @property
+    def deferred_backoff_until(self) -> datetime | None:
+        """Return the end of the deferred backoff window, if one is active."""
+        return self._deferred_backoff_until
+
+    @property
+    def transient_failures(self) -> int:
+        """Return the number of consecutive transient provider failures."""
+        return self._transient_failures
 
     async def _async_update_data(self) -> dict[str, AstraMeterReading]:
         """Fetch latest Astra data."""
@@ -296,6 +338,20 @@ class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]
             )
             if isinstance(err, AstraRateLimitError) and err.retry_after is not None:
                 raise UpdateFailed(str(err), retry_after=err.retry_after) from err
+            if self.response_class in {
+                "network_error",
+                "protocol_error",
+                "deferred_protocol",
+                "empty_html",
+                "http_error",
+            }:
+                # Retry a transient failure sooner than the next full poll, with
+                # bounded exponential backoff and jitter.
+                self._transient_failures += 1
+                raise UpdateFailed(
+                    str(err),
+                    retry_after=_transient_backoff_delay(self._transient_failures),
+                ) from err
             raise UpdateFailed(str(err)) from err
 
         now = dt_util.utcnow()
@@ -350,6 +406,7 @@ class AstraEnergyCoordinator(DataUpdateCoordinator[dict[str, AstraMeterReading]]
         self.last_successful_at = now
         self._deferred_failures = 0
         self._deferred_backoff_until = None
+        self._transient_failures = 0
         self.last_error = None
         self._last_mobile_success_at = now
         await self._async_update_web_session_status()
@@ -881,6 +938,24 @@ def _meter_id_from_entity_registry(hass: HomeAssistant) -> str | None:
         return None
     meter_id = unique_id[len(prefix) : -len(suffix)]
     return meter_id or None
+
+
+def _statistic_id_for(hass: HomeAssistant, meter_id: str, channel: str) -> str:
+    """Return the statistic id of the entity that owns one meter channel.
+
+    Recorder statistics attach to an entity by statistic id, so the id must be
+    the registered entity id, not a guess rebuilt from the default object id.
+    Entities created before the per-meter object id existed keep their original
+    entity id, and an unregistered entity falls back to the historical name.
+    """
+    try:
+        from homeassistant.helpers import entity_registry as er
+    except ImportError:
+        return f"sensor.{SENSOR_OBJECT_IDS[channel]}"
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{DOMAIN}_{meter_id}_{channel}"
+    )
+    return entity_id or f"sensor.{SENSOR_OBJECT_IDS[channel]}"
 
 
 def _recorder_fallback_reading_from_statistics(

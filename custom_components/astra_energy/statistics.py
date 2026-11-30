@@ -36,9 +36,12 @@ from .const import (
     HISTORY_GRANULARITY_QUARTER_HOUR,
     ISSUE_BACKFILL_FAILED,
     SENSOR_DISPLAY_NAMES,
-    SENSOR_OBJECT_IDS,
 )
-from .coordinator import AstraEnergyCoordinator, _meter_id_from_entity_registry
+from .coordinator import (
+    AstraEnergyCoordinator,
+    _meter_id_from_entity_registry,
+    _statistic_id_for,
+)
 from .reporting import async_create_issue, async_delete_issue, summarize_counts
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,6 +50,11 @@ RECORDER_SOURCE = "recorder"
 INTERVAL_CACHE_STORAGE_KEY = "astra_energy.interval_payload_cache"
 INTERVAL_CACHE_STORAGE_VERSION = 2
 STATISTIC_IMPORT_BATCH_SIZE = 50
+# A cumulative counter can be revised downwards by the provider, but a drop
+# larger than one hour at the channel's default cap is a meter replacement or a
+# glitched sample and must not move the baseline.
+_MAX_ABSOLUTE_ROLLBACK_KWH = 50.0
+
 
 @dataclass(frozen=True)
 class StatisticChannel:
@@ -157,6 +165,7 @@ def _statistics_rows(
     skipped_negative = 0
     skipped_rollback = 0
     skipped_spike = 0
+    rebalanced_rollback = 0
     for reading in sorted(
         readings,
         key=lambda item: (item.timestamp or dt_util.utcnow(), item.meter_id),
@@ -171,28 +180,47 @@ def _statistics_rows(
             continue
         if previous_total is not None:
             delta = total - previous_total
+            elapsed_hours = (
+                max((timestamp - previous_timestamp).total_seconds() / 3600, 0.25)
+                if previous_timestamp is not None
+                else None
+            )
             if delta < 0:
                 if allow_reset:
                     current_sum += total
-                    previous_total = total
-                    previous_timestamp = timestamp
-                    rows_by_start[start] = {
-                        "start": start,
-                        "state": total,
-                        "sum": current_sum,
-                    }
+                elif -delta > (
+                    max_hourly_delta * elapsed_hours
+                    if max_hourly_delta is not None and elapsed_hours is not None
+                    else _MAX_ABSOLUTE_ROLLBACK_KWH
+                ):
+                    # A drop far larger than the channel can deliver in the
+                    # elapsed time is a provider glitch or a replaced meter, not
+                    # a late revision, so keep the established baseline.
+                    skipped_rollback += 1
                     continue
+                else:
+                    # The provider revised a cumulative counter downwards; Astra
+                    # documents late grid/solar corrections. Re-baseline on the
+                    # new total and still emit the row. Skipping it left
+                    # previous_total at the stale higher value, so every later
+                    # reading was compared against it and dropped too, freezing
+                    # the channel's statistics behind a single warning.
+                    rebalanced_rollback += 1
+                previous_total = total
                 previous_timestamp = timestamp
-                skipped_rollback += 1
+                rows_by_start[start] = {
+                    "start": start,
+                    "state": total,
+                    "sum": current_sum,
+                }
                 continue
-            if max_hourly_delta is not None and previous_timestamp is not None:
-                elapsed_hours = max(
-                    (timestamp - previous_timestamp).total_seconds() / 3600,
-                    0.25,
-                )
-                if delta > max_hourly_delta * elapsed_hours:
-                    skipped_spike += 1
-                    continue
+            if (
+                max_hourly_delta is not None
+                and elapsed_hours is not None
+                and delta > max_hourly_delta * elapsed_hours
+            ):
+                skipped_spike += 1
+                continue
             current_sum += delta
         previous_total = total
         previous_timestamp = timestamp
@@ -201,12 +229,14 @@ def _statistics_rows(
             "state": total,
             "sum": current_sum,
         }
-    if skipped_negative or skipped_rollback or skipped_spike:
+    if skipped_negative or skipped_rollback or skipped_spike or rebalanced_rollback:
         _LOGGER.warning(
-            "Skipped Astra statistic rows attr=%s negative=%s rollback=%s spike=%s",
+            "Adjusted Astra statistic rows attr=%s negative=%s rollback=%s "
+            "rebalanced=%s spike=%s",
             value_attr,
             skipped_negative,
             skipped_rollback,
+            rebalanced_rollback,
             skipped_spike,
         )
     return list(rows_by_start.values())
@@ -220,8 +250,14 @@ def _nondecreasing_statistics_rows(
     sum_start: float | None,
     previous_start: datetime | None = None,
     max_hourly_delta: float | None = None,
+    allow_state_decrease: bool = False,
 ) -> list[dict]:
-    """Drop recorder rows that would move a cumulative statistic backwards or spike."""
+    """Drop recorder rows that would move a cumulative statistic backwards or spike.
+
+    ``allow_state_decrease`` keeps rows whose ``state`` moved down because the
+    provider revised a cumulative counter. The ``sum`` guard still applies, and
+    ``sum`` is the value the Energy dashboard consumes.
+    """
     filtered: list[dict] = []
     previous_state = state_start
     previous_sum = sum_start
@@ -236,6 +272,7 @@ def _nondecreasing_statistics_rows(
             previous_state is not None
             and state is not None
             and state < previous_state
+            and not allow_state_decrease
         ):
             dropped_state += 1
             continue
@@ -478,19 +515,19 @@ async def _async_interval_start_baseline(
     meter_id = template.meter_id if template is not None else _meter_id_from_entity_registry(hass)
     if meter_id is None:
         return None
-    statistic_ids = {
-        f"sensor.{SENSOR_OBJECT_IDS[channel]}"
+    channel_ids = {
+        channel: _statistic_id_for(hass, meter_id, channel)
         for channel in ("imported_energy", "solar_energy", "total_energy", "raw_grid_energy")
     }
     states = await _async_statistic_starts(
         hass,
-        statistic_ids,
+        set(channel_ids.values()),
         start,
     )
-    grid_state = states.get(f"sensor.{SENSOR_OBJECT_IDS['imported_energy']}", {})
-    solar_state = states.get(f"sensor.{SENSOR_OBJECT_IDS['solar_energy']}", {})
-    total_state = states.get(f"sensor.{SENSOR_OBJECT_IDS['total_energy']}", {})
-    raw_grid_state = states.get(f"sensor.{SENSOR_OBJECT_IDS['raw_grid_energy']}", {})
+    grid_state = states.get(channel_ids["imported_energy"], {})
+    solar_state = states.get(channel_ids["solar_energy"], {})
+    total_state = states.get(channel_ids["total_energy"], {})
+    raw_grid_state = states.get(channel_ids["raw_grid_energy"], {})
     grid = grid_state.get("state")
     solar = solar_state.get("state")
     total = total_state.get("state")
@@ -783,11 +820,11 @@ async def async_backfill_statistics(  # pragma: no cover
         else None
     )
 
-    for meter_readings in grouped.values():
+    for meter_id, meter_readings in grouped.items():
         if not meter_readings:
             continue
         for channel, channel_def in statistic_channels.items():
-            statistic_id = f"sensor.{SENSOR_OBJECT_IDS[channel]}"
+            statistic_id = _statistic_id_for(hass, meter_id, channel)
             metadata = StatisticMetaData(
                 has_sum=channel_def.has_sum,
                 mean_type=(
@@ -900,6 +937,7 @@ async def async_backfill_statistics(  # pragma: no cover
                     value_attr=channel_def.value_attr,
                     state_start=statistic_start.get("state"),
                     sum_start=statistic_start.get("sum"),
+                    allow_state_decrease=True,
                     previous_start=statistic_start.get("start"),
                     max_hourly_delta=(
                         coordinator.config_entry.options.get(
