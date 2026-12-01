@@ -199,9 +199,11 @@ quarter-hour values, and object/grid split controls. Details are documented in
 ### HACS Installation
 
 This repository is HACS-compatible as a custom integration. The current
-published revision is `v0.1.0-alpha.70`; it adds the current browser login
-flow, reuses login overview data, caches slow current-year metrics, and skips
-redundant live energy-balance requests. Provider requests are serialized per
+published revision is `v0.1.0-alpha.71`; it migrates config entries to
+version 2 (legacy 900 s poll becomes 3600 s), names devices per meter,
+matches statistics to the registered entity id, retries transient failures
+with a jittered 5 min to 1 h backoff, and redacts proxy credentials in
+diagnostics. The proxy URL no longer has a default. Provider requests are serialized per
 client so refresh and backfill work cannot create concurrent Astra API bursts.
 For the private repository, make sure HACS has GitHub access to
 `MaxRink/astra-energy-ha`, then add it as a custom repository:
