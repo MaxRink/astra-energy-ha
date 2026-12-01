@@ -57,7 +57,7 @@ def _transport_timeout(seconds: float) -> Any:
     total = max(1.0, min(float(seconds), float(DEFAULT_REQUEST_TIMEOUT)))
     try:
         from aiohttp import ClientTimeout
-    except ModuleNotFoundError:  # pragma: no cover - test environment
+    except ModuleNotFoundError:
         return total
     return ClientTimeout(
         total=total,

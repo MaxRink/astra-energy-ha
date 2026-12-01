@@ -246,10 +246,30 @@ def test_transient_backoff_can_be_added_to_a_loop_time() -> None:
     assert loop_time + astra_coordinator._transient_backoff_seconds(1) > loop_time
 
 
-def test_transport_timeout_never_exceeds_the_configured_cap() -> None:
+def test_transport_timeout_never_exceeds_the_configured_cap(monkeypatch) -> None:
+    # Without aiohttp the client falls back to the scalar total timeout.
+    monkeypatch.setitem(sys.modules, "aiohttp", None)
     assert astra_api._transport_timeout(600) == float(astra_api.DEFAULT_REQUEST_TIMEOUT)
     assert astra_api._transport_timeout(0) == 1.0
     assert astra_api._transport_timeout(12) == 12.0
+
+
+def test_transport_timeout_bounds_every_aiohttp_phase(monkeypatch) -> None:
+    @dataclass
+    class ClientTimeout:
+        total: float
+        connect: float
+        sock_read: float
+
+    monkeypatch.setitem(sys.modules, "aiohttp", types.SimpleNamespace(ClientTimeout=ClientTimeout))
+    cap = float(astra_api.DEFAULT_REQUEST_TIMEOUT)
+    assert astra_api._transport_timeout(600) == ClientTimeout(
+        total=cap,
+        connect=min(astra_api._REQUEST_CONNECT_TIMEOUT, cap),
+        sock_read=min(astra_api._REQUEST_SOCK_READ_TIMEOUT, cap),
+    )
+    # A short remaining budget must also cap the connect and read phases.
+    assert astra_api._transport_timeout(3) == ClientTimeout(total=3.0, connect=3.0, sock_read=3.0)
 
 
 def test_redact_url_credentials_strips_userinfo() -> None:
@@ -265,6 +285,11 @@ def test_redact_url_credentials_strips_userinfo() -> None:
     assert astra_api.redact_url_credentials(None) is None
     # Not a URL: nothing to strip, and the text must survive unchanged.
     assert astra_api.redact_url_credentials("user@example.test") == "user@example.test"
+    # urlsplit raises on an unclosed IPv6 literal; the credentials must not leak.
+    assert (
+        astra_api.redact_url_credentials("http://user:secret@[::1:8080/graph")
+        == "**REDACTED**"
+    )
 
 
 def test_proxy_url_validation_matches_config_flow_expectations() -> None:
@@ -277,6 +302,9 @@ def test_proxy_url_validation_matches_config_flow_expectations() -> None:
         "proxy_url_invalid"
     )
     assert astra_api.proxy_url_error("ftp://proxy.test", enabled=True) == (
+        "proxy_url_invalid"
+    )
+    assert astra_api.proxy_url_error("http://[::1:43104", enabled=True) == (
         "proxy_url_invalid"
     )
 
