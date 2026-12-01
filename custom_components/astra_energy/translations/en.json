@@ -7,7 +7,9 @@
     "error": {
       "cannot_connect": "Could not reach Astra. The mobile endpoint may be temporarily empty, rate-limited, or blocked for this IP; Home Assistant will retry.",
       "invalid_auth": "Astra rejected the credentials. Use the full, case-sensitive email address and the current password.",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "proxy_url_invalid": "The browser proxy URL must be an absolute http:// or https:// URL.",
+      "proxy_url_required": "Enable the browser proxy only after entering its URL."
     },
     "step": {
       "user": {

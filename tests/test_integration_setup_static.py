@@ -40,15 +40,31 @@ def test_import_statistics_registers_scheduled_backfill() -> None:
     assert "_cancel_initial_backfill" in source
 
 
-def test_setup_normalizes_legacy_default_poll_interval() -> None:
-    """Existing entries created with the old default should move to hourly polling."""
+def test_migration_moves_legacy_default_poll_interval() -> None:
+    """Existing entries created with the old default must migrate to hourly polling."""
     source = (
         Path(__file__).parents[1] / "custom_components" / "astra_energy" / "__init__.py"
     ).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    migrate = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_migrate_entry"
+    )
+    body = ast.get_source_segment(source, migrate)
 
     assert "_LEGACY_DEFAULT_POLL_INTERVAL = 900" in source
-    assert "CONF_POLL_INTERVAL: DEFAULT_POLL_INTERVAL" in source
-    assert "_normalize_entry_options(hass, entry)" in source
+    assert "options[CONF_POLL_INTERVAL] = DEFAULT_POLL_INTERVAL" in body
+    assert "version=CONFIG_ENTRY_VERSION" in body
+    # The old in-setup rewrite must be gone: it ran on every start and could not
+    # be tested or rolled back.
+    assert "_normalize_entry_options" not in source
+    setup = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry"
+    )
+    assert "async_migrate_entry" not in ast.get_source_segment(source, setup)
 
 
 def test_backfill_service_accepts_days_alias() -> None:
@@ -109,8 +125,10 @@ def test_options_flow_auto_reloads_config_entry() -> None:
     ).read_text(encoding="utf-8")
 
     assert "class AstraEnergyOptionsFlow(config_entries.OptionsFlowWithReload):" in source
-    assert "data_schema=_options_schema(dict(self._config_entry.options))" in source
+    assert "data_schema=_options_schema(defaults)" in source
     assert "data_schema=_data_schema(dict(self._config_entry.options))" not in source
+    # A rejected proxy URL must re-render the form instead of saving the entry.
+    assert "errors[CONF_BROWSER_PROXY_URL] = url_error" in source
 
 
 def test_setup_treats_missing_stored_credentials_as_reauth() -> None:
@@ -123,11 +141,16 @@ def test_setup_treats_missing_stored_credentials_as_reauth() -> None:
     assert 'entry.data.get(CONF_PASSWORD)' in source
     assert "ConfigEntryAuthFailed(" in source
     assert "reauthenticate the integration" in source
-    assert "async_start_reauth" in source
 
 
-def test_background_auth_failure_starts_reauth_without_reraising() -> None:
-    """Detached refresh tasks must start HA reauth themselves."""
+def test_background_refresh_leaves_reauth_to_the_coordinator() -> None:
+    """DataUpdateCoordinator.async_refresh swallows ConfigEntryAuthFailed and reauths.
+
+    Home Assistant 2026.11 `_async_refresh` handles the auth failure itself
+    (`async_start_reauth_if_available`) and only re-raises when
+    `raise_on_auth_failed` is set, which `async_refresh` does not do. The old
+    handler could therefore never run; the task must only record the outcome.
+    """
     source = (
         Path(__file__).parents[1] / "custom_components" / "astra_energy" / "__init__.py"
     ).read_text(encoding="utf-8")
@@ -138,22 +161,17 @@ def test_background_auth_failure_starts_reauth_without_reraising() -> None:
         if isinstance(node, ast.AsyncFunctionDef)
         and node.name == "_async_background_initial_refresh"
     )
-    handler = next(
-        handler
+    body = ast.get_source_segment(source, function)
+
+    assert not any(
+        isinstance(handler.type, ast.Name) and handler.type.id == "ConfigEntryAuthFailed"
         for node in ast.walk(function)
         if isinstance(node, ast.Try)
         for handler in node.handlers
-        if isinstance(handler.type, ast.Name)
-        and handler.type.id == "ConfigEntryAuthFailed"
     )
-
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "async_start_reauth"
-        for node in ast.walk(handler)
-    )
-    assert not any(isinstance(node, ast.Raise) for node in ast.walk(handler))
+    assert "async_start_reauth" not in body
+    assert "coordinator.last_update_success" in body
+    assert "initial_refresh_failed" in body
 
 
 def test_reauth_updates_existing_entry_and_handles_removed_entry() -> None:

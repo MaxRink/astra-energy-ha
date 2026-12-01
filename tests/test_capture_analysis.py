@@ -87,6 +87,8 @@ class StubSensorEntity:
 
 homeassistant_core_mod.HomeAssistant = object
 homeassistant_config_entries_mod.ConfigEntryAuthFailed = RuntimeError
+homeassistant_const_mod.CONF_PASSWORD = "password"
+homeassistant_const_mod.CONF_USERNAME = "username"
 homeassistant_const_mod.UnitOfEnergy = types.SimpleNamespace(KILO_WATT_HOUR="kWh")
 homeassistant_const_mod.UnitOfPower = types.SimpleNamespace(WATT="W")
 homeassistant_sensor_mod.SensorDeviceClass = types.SimpleNamespace(
@@ -108,7 +110,15 @@ homeassistant_entity_mod.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diag
 homeassistant_aiohttp_mod.async_get_clientsession = lambda _hass: None
 homeassistant_update_coordinator_mod.DataUpdateCoordinator = StubDataUpdateCoordinator
 homeassistant_update_coordinator_mod.CoordinatorEntity = StubCoordinatorEntity
-homeassistant_update_coordinator_mod.UpdateFailed = RuntimeError
+class StubUpdateFailed(RuntimeError):
+    """Mirror UpdateFailed's retry_after keyword for the coordinator tests."""
+
+    def __init__(self, *args, retry_after=None, **kwargs):
+        super().__init__(*args)
+        self.retry_after = retry_after
+
+
+homeassistant_update_coordinator_mod.UpdateFailed = StubUpdateFailed
 homeassistant_dt_mod.utcnow = lambda: dt.datetime(2026, 6, 20, 12, 0, 0, tzinfo=dt.UTC)
 homeassistant_dt_mod.as_utc = lambda value: value.astimezone(dt.UTC)
 homeassistant_util_mod.dt = homeassistant_dt_mod
@@ -177,6 +187,31 @@ sensor_spec.loader.exec_module(astra_sensor)
 astra_coordinator = sys.modules["custom_components.astra_energy.coordinator"]
 
 
+def _stub_redact(data, to_redact):
+    """Minimal stand-in for homeassistant.components.diagnostics.async_redact_data."""
+    if isinstance(data, dict):
+        return {
+            key: "**REDACTED**" if key in to_redact else _stub_redact(value, to_redact)
+            for key, value in data.items()
+        }
+    if isinstance(data, list):
+        return [_stub_redact(item, to_redact) for item in data]
+    return data
+
+
+homeassistant_diagnostics_mod = types.ModuleType("homeassistant.components.diagnostics")
+homeassistant_diagnostics_mod.async_redact_data = _stub_redact
+sys.modules["homeassistant.components.diagnostics"] = homeassistant_diagnostics_mod
+
+diagnostics_spec = importlib.util.spec_from_file_location(
+    "custom_components.astra_energy.diagnostics", component_dir / "diagnostics.py"
+)
+assert diagnostics_spec and diagnostics_spec.loader
+astra_diagnostics = importlib.util.module_from_spec(diagnostics_spec)
+sys.modules[diagnostics_spec.name] = astra_diagnostics
+diagnostics_spec.loader.exec_module(astra_diagnostics)
+
+
 def test_deferred_error_classification_is_sanitized() -> None:
     err = astra_api.AstraDeferredDataError(
         "Astra response is too short; http_status=200; response_bytes=0; content_type=html"
@@ -188,6 +223,108 @@ def test_deferred_error_classification_is_sanitized() -> None:
     assert astra_coordinator._response_class_for_error(
         astra_api.AstraRateLimitError(429, 4)
     ) == "rate_limited"
+
+
+def test_transient_backoff_is_jittered_and_bounded() -> None:
+    delays = [
+        astra_coordinator._transient_backoff_seconds(n) for n in range(1, 12)
+    ]
+
+    # Seconds, not timedelta: HA does int(loop.time()) + update_interval.
+    assert all(isinstance(delay, float) for delay in delays)
+    assert 240.0 <= delays[0] <= 360.0
+    assert all(
+        delay <= astra_coordinator._TRANSIENT_BACKOFF_MAX.total_seconds() * 1.2
+        for delay in delays
+    )
+    assert delays[-1] >= astra_coordinator._TRANSIENT_BACKOFF_MAX.total_seconds() * 0.8
+
+
+def test_transient_backoff_can_be_added_to_a_loop_time() -> None:
+    """A timedelta here would break HA's reschedule path with a TypeError."""
+    loop_time = 1000.0
+    assert loop_time + astra_coordinator._transient_backoff_seconds(1) > loop_time
+
+
+def test_transport_timeout_never_exceeds_the_configured_cap(monkeypatch) -> None:
+    # Without aiohttp the client falls back to the scalar total timeout.
+    monkeypatch.setitem(sys.modules, "aiohttp", None)
+    assert astra_api._transport_timeout(600) == float(astra_api.DEFAULT_REQUEST_TIMEOUT)
+    assert astra_api._transport_timeout(0) == 1.0
+    assert astra_api._transport_timeout(12) == 12.0
+
+
+def test_transport_timeout_bounds_every_aiohttp_phase(monkeypatch) -> None:
+    @dataclass
+    class ClientTimeout:
+        total: float
+        connect: float
+        sock_read: float
+
+    monkeypatch.setitem(sys.modules, "aiohttp", types.SimpleNamespace(ClientTimeout=ClientTimeout))
+    cap = float(astra_api.DEFAULT_REQUEST_TIMEOUT)
+    assert astra_api._transport_timeout(600) == ClientTimeout(
+        total=cap,
+        connect=min(astra_api._REQUEST_CONNECT_TIMEOUT, cap),
+        sock_read=min(astra_api._REQUEST_SOCK_READ_TIMEOUT, cap),
+    )
+    # A short remaining budget must also cap the connect and read phases.
+    assert astra_api._transport_timeout(3) == ClientTimeout(total=3.0, connect=3.0, sock_read=3.0)
+
+
+def test_redact_url_credentials_strips_userinfo() -> None:
+    assert (
+        astra_api.redact_url_credentials("http://user:secret@proxy.test:8080/graph?x=1")
+        == "http://proxy.test:8080/graph?x=1"
+    )
+    assert (
+        astra_api.redact_url_credentials("https://proxy.test:8443")
+        == "https://proxy.test:8443"
+    )
+    assert astra_api.redact_url_credentials("") == ""
+    assert astra_api.redact_url_credentials(None) is None
+    # Not a URL: nothing to strip, and the text must survive unchanged.
+    assert astra_api.redact_url_credentials("user@example.test") == "user@example.test"
+    # urlsplit raises on an unclosed IPv6 literal; the credentials must not leak.
+    assert (
+        astra_api.redact_url_credentials("http://user:secret@[::1:8080/graph")
+        == "**REDACTED**"
+    )
+
+
+def test_proxy_url_validation_matches_config_flow_expectations() -> None:
+    assert astra_api.proxy_url_error("", enabled=False) is None
+    assert astra_api.proxy_url_error("", enabled=True) == "proxy_url_required"
+    assert astra_api.proxy_url_error("http://proxy.test:43104", enabled=True) is None
+    assert astra_api.proxy_url_error("https://proxy.test/graph", enabled=False) is None
+    # aiohttp would reject these, so the options flow must not save them
+    assert astra_api.proxy_url_error("proxy.test:43104", enabled=True) == (
+        "proxy_url_invalid"
+    )
+    assert astra_api.proxy_url_error("ftp://proxy.test", enabled=True) == (
+        "proxy_url_invalid"
+    )
+    assert astra_api.proxy_url_error("http://[::1:43104", enabled=True) == (
+        "proxy_url_invalid"
+    )
+
+
+def test_action_budget_stops_endpoint_failover(monkeypatch) -> None:
+    first_url = "https://first.test/action.php"
+    second_url = "https://second.test/action.php"
+    session = FakeSession(error=astra_api.AstraNetworkError("connection timed out"))
+    client = astra_api.AstraClient(
+        session,
+        username="user@example.test",
+        password="secret",
+        base_url=f"{first_url},{second_url}",
+    )
+    monkeypatch.setattr(astra_api, "_ACTION_BUDGET_SECONDS", 0.0)
+
+    with pytest.raises(astra_api.AstraNetworkError, match="connection timed out"):
+        asyncio.run(client._post_action("auth_login", s_sid="sid"))
+
+    assert [call[0][0] for call in session.calls] == [first_url]
 
 
 def test_deferred_backoff_is_bounded() -> None:
@@ -202,6 +339,77 @@ def test_deferred_backoff_is_bounded() -> None:
         dt.timedelta(hours=1),
         dt.timedelta(hours=1),
     ]
+
+
+def test_coordinator_retries_transient_failure_before_the_next_poll(monkeypatch) -> None:
+    async def create_issue(*_args, **_kwargs):
+        return None
+
+    class Client:
+        async def async_get_meters(self):
+            raise astra_api.AstraNetworkError("connection reset")
+
+    monkeypatch.setattr(astra_coordinator, "async_create_issue", create_issue)
+    coordinator = astra_coordinator.AstraEnergyCoordinator(
+        hass=object(),
+        entry=types.SimpleNamespace(options={}),
+        username="user@example.test",
+        password="secret",
+        base_url="https://example.test",
+        update_interval=dt.timedelta(hours=1),
+    )
+    coordinator.client = Client()
+
+    async def web_status():
+        coordinator.web_session_status = {"status": "disabled"}
+
+    coordinator._async_update_web_session_status = web_status
+
+    with pytest.raises(RuntimeError, match="connection reset") as excinfo:
+        asyncio.run(coordinator._async_update_data())
+
+    retry_after = excinfo.value.retry_after
+    assert isinstance(retry_after, float)
+    assert 240.0 <= retry_after <= 360.0
+    loop_time = 1000.0
+    # This is exactly what Home Assistant does in _schedule_refresh.
+    assert loop_time + retry_after > loop_time
+    assert coordinator.transient_failures == 1
+    assert coordinator.setup_state == "initial_refresh_pending"
+
+
+def test_coordinator_backs_off_unclassified_provider_failure(monkeypatch) -> None:
+    """Any provider failure backs off instead of waiting a full poll interval."""
+    async def create_issue(*_args, **_kwargs):
+        return None
+
+    class Client:
+        async def async_get_meters(self):
+            raise astra_api.AstraApiError("unknown payload corner")
+
+    monkeypatch.setattr(astra_coordinator, "async_create_issue", create_issue)
+    coordinator = astra_coordinator.AstraEnergyCoordinator(
+        hass=object(),
+        entry=types.SimpleNamespace(options={}),
+        username="user@example.test",
+        password="secret",
+        base_url="https://example.test",
+        update_interval=dt.timedelta(hours=1),
+    )
+    coordinator.client = Client()
+
+    async def web_status():
+        coordinator.web_session_status = {"status": "disabled"}
+
+    coordinator._async_update_web_session_status = web_status
+
+    with pytest.raises(RuntimeError, match="unknown payload corner") as excinfo:
+        asyncio.run(coordinator._async_update_data())
+
+    retry_after = excinfo.value.retry_after
+    assert isinstance(retry_after, float)
+    assert retry_after <= astra_coordinator._TRANSIENT_BACKOFF_MAX.total_seconds() * 1.2
+    assert coordinator.transient_failures == 1
 
 
 def test_deferred_backoff_skips_provider_and_preserves_last_error() -> None:
@@ -904,7 +1112,50 @@ def test_captured_interval_catchup_does_not_weight_itself() -> None:
     )
 
 
-def test_interval_history_imports_available_days_when_other_days_fail() -> None:
+def test_interval_history_aborts_the_window_on_rate_limit() -> None:
+    client = astra_api.AstraClient(
+        object(),
+        username="user@example.test",
+        password="secret",
+        base_url="https://example.test",
+    )
+    client._authenticated = True
+    requested: list[str] = []
+
+    async def latest():
+        return [
+            astra_api.AstraMeterReading(
+                meter_id="meter_1",
+                meter_name="Main meter",
+                timestamp=dt.datetime(2026, 6, 20, tzinfo=dt.UTC),
+                power_w=None,
+                imported_kwh_total=100.0,
+                grid_kwh_total=100.0,
+                solar_kwh_total=0.0,
+                total_kwh=100.0,
+            )
+        ]
+
+    async def throttled(_action, **params):
+        requested.append(params["s_datum"])
+        raise astra_api.AstraRateLimitError(429, 30)
+
+    client._read_latest_meter_stands = latest
+    client._get_json = throttled
+
+    with pytest.raises(astra_api.AstraRateLimitError):
+        asyncio.run(
+            client.async_get_historical_interval_meter_stands(
+                dt.datetime(2026, 6, 18, 0, 0, tzinfo=dt.UTC),
+                dt.datetime(2026, 6, 20, 0, 0, tzinfo=dt.UTC),
+            )
+        )
+
+    # The set flag stops the remaining days from hitting a throttling provider.
+    assert len(requested) < 3
+
+
+def test_interval_history_rejects_partially_fetched_window() -> None:
     payload = {
         "auth": "1",
         "data": [
@@ -945,18 +1196,16 @@ def test_interval_history_imports_available_days_when_other_days_fail() -> None:
     client._read_latest_meter_stands = fake_latest
     client._get_json = fake_get_json
 
-    readings = asyncio.run(
-        client.async_get_historical_interval_meter_stands(
-            dt.datetime(2026, 6, 19, 0, 0, tzinfo=dt.UTC),
-            dt.datetime(2026, 6, 20, 0, 30, tzinfo=dt.UTC),
+    # A partially fetched window must not be imported: the missing day leaves a
+    # hole in a cumulative series that the importer would attribute to the wrong
+    # hour, and the old code filled it with zero kWh.
+    with pytest.raises(astra_api.AstraDeferredDataError, match="2026-06-19"):
+        asyncio.run(
+            client.async_get_historical_interval_meter_stands(
+                dt.datetime(2026, 6, 19, 0, 0, tzinfo=dt.UTC),
+                dt.datetime(2026, 6, 20, 0, 30, tzinfo=dt.UTC),
+            )
         )
-    )
-
-    assert [reading.timestamp for reading in readings] == [
-        dt.datetime(2026, 6, 19, 22, 15, tzinfo=dt.UTC),
-        dt.datetime(2026, 6, 19, 22, 30, tzinfo=dt.UTC),
-    ]
-    assert [reading.total_kwh for reading in readings] == [100.25, 100.5]
 
 
 def test_interval_history_uses_cached_day_when_fetch_fails() -> None:
@@ -3710,7 +3959,7 @@ def test_recent_overlap_rows_keep_existing_recorder_sum() -> None:
     ]
 
 
-def test_statistics_rows_never_decrease_sum_when_meter_state_drops() -> None:
+def test_statistics_rows_rebaseline_after_provider_rollback() -> None:
     rows = statistics._statistics_rows(
         [
             astra_api.AstraMeterReading(
@@ -3741,11 +3990,13 @@ def test_statistics_rows_never_decrease_sum_when_meter_state_drops() -> None:
         "grid_kwh_total",
     )
 
-    assert [row["state"] for row in rows] == [200.0]
-    assert [row["sum"] for row in rows] == [0.0]
+    # 200 -> 150 is a documented late revision, so the row is emitted with a
+    # re-baselined state and the sum only grows by the following increase.
+    assert [row["state"] for row in rows] == [200.0, 150.0, 175.0]
+    assert [row["sum"] for row in rows] == [0.0, 0.0, 25.0]
 
 
-def test_statistics_rows_aggregate_repeated_rollbacks_in_one_warning(caplog) -> None:
+def test_statistics_rows_aggregate_rebalanced_rollbacks_in_one_warning(caplog) -> None:
     caplog.set_level(logging.WARNING)
 
     rows = statistics._statistics_rows(
@@ -3779,9 +4030,13 @@ def test_statistics_rows_aggregate_repeated_rollbacks_in_one_warning(caplog) -> 
     )
 
     messages = [record.getMessage() for record in caplog.records]
-    assert rows == [{"start": dt.datetime(2026, 6, 19, 0, 0, tzinfo=dt.UTC), "state": 200.0, "sum": 0.0}]
+    assert [row["state"] for row in rows] == [200.0, 150.0, 175.0]
+    assert [row["sum"] for row in rows] == [0.0, 0.0, 25.0]
     assert messages == [
-        "Skipped Astra statistic rows attr=grid_kwh_total negative=0 rollback=2 spike=0"
+        (
+            "Adjusted Astra statistic rows attr=grid_kwh_total negative=0 rollback=0 "
+            "rebalanced=1 spike=0"
+        )
     ]
     assert all("previous=" not in message and "current=" not in message for message in messages)
 
@@ -3840,12 +4095,20 @@ def test_statistics_rows_resume_after_gap_without_resetting_sum() -> None:
         max_hourly_delta=50.0,
     )
 
+    # The first reading sits 0.99 kWh below the recorder state, which is a
+    # plausible revision: it re-baselines without adding energy, and the sum
+    # still only grows.
     assert rows == [
+        {
+            "start": dt.datetime(2026, 6, 28, 14, 0, tzinfo=dt.UTC),
+            "state": 4869.496,
+            "sum": pytest.approx(134.9578995426582),
+        },
         {
             "start": dt.datetime(2026, 6, 28, 15, 0, tzinfo=dt.UTC),
             "state": 4870.884,
-            "sum": pytest.approx(135.35326446613627),
-        }
+            "sum": pytest.approx(136.34589954265812),
+        },
     ]
 
 
@@ -3877,11 +4140,67 @@ def test_statistics_rows_resume_after_overlap_exceeds_existing_state() -> None:
 
     assert rows == [
         {
+            "start": dt.datetime(2026, 6, 24, 21, 0, tzinfo=dt.UTC),
+            "state": 5598.5,
+            "sum": pytest.approx(5416.9),
+        },
+        {
             "start": dt.datetime(2026, 6, 25, 5, 0, tzinfo=dt.UTC),
             "state": 5609.0,
-            "sum": pytest.approx(5417.7),
-        }
+            "sum": pytest.approx(5427.4),
+        },
     ]
+
+
+def test_statistics_rows_recover_after_a_rejected_rollback() -> None:
+    """A skipped implausible drop must still move the baseline.
+
+    The old code left `previous_total` at the stale, higher value, so every
+    later reading was rejected against it and the channel stayed frozen after
+    one glitched sample.
+    """
+    readings = [
+        astra_api.AstraMeterReading(
+            meter_id="meter_1",
+            meter_name="Main meter",
+            timestamp=dt.datetime(2026, 6, 19, hour, 0, tzinfo=dt.UTC),
+            power_w=None,
+            imported_kwh_total=total,
+            grid_kwh_total=total,
+        )
+        for hour, total in enumerate([10000.0, 10010.0, 5.0, 15.0, 25.0])
+    ]
+
+    rows = statistics._statistics_rows(readings, "grid_kwh_total", max_hourly_delta=50.0)
+
+    # 10000 -> 10010 is a normal increase, 10010 -> 5 is rejected as a reset, and
+    # the readings after it are emitted again against the new baseline. The two
+    # post-reset deltas are real consumption, which is why the sum reaches 30 and
+    # not 10: the reset sample itself contributed nothing.
+    assert [row["state"] for row in rows] == [10000.0, 10010.0, 15.0, 25.0]
+    assert [row["sum"] for row in rows] == [0.0, 10.0, 20.0, 30.0]
+
+
+def test_statistics_rows_revision_keeps_sum_monotonic() -> None:
+    """The review acceptance case: 100.0, 100.5, 95.0, 95.4 -> sum 0.9, state 95.4."""
+    rows = statistics._statistics_rows(
+        [
+            astra_api.AstraMeterReading(
+                meter_id="meter_1",
+                meter_name="Main meter",
+                timestamp=dt.datetime(2026, 6, 19, hour, 0, tzinfo=dt.UTC),
+                power_w=None,
+                imported_kwh_total=total,
+                grid_kwh_total=total,
+            )
+            for hour, total in enumerate([100.0, 100.5, 95.0, 95.4])
+        ],
+        "grid_kwh_total",
+    )
+
+    assert rows[-1]["state"] == pytest.approx(95.4)
+    assert rows[-1]["sum"] == pytest.approx(0.9)
+    assert [row["sum"] for row in rows] == sorted(row["sum"] for row in rows)
 
 
 def test_statistics_rows_skip_implausible_hourly_jump() -> None:
@@ -4027,6 +4346,12 @@ def test_interval_hour_start_handles_exact_hour() -> None:
 
 
 def test_statistics_ids_match_suggested_entity_ids() -> None:
+    """The historical fallback still matches the suggested object ids.
+
+    On a single-meter entry the object id is unchanged, so the statistic id the
+    importer falls back to is the same one the sensor suggests.
+    """
+    descriptions = {d.key: d for d in astra_sensor.SENSOR_DESCRIPTIONS}
     for channel, object_id in {
         "imported_energy": "astra_grid_energy",
         "solar_energy": "astra_solar_energy",
@@ -4035,7 +4360,11 @@ def test_statistics_ids_match_suggested_entity_ids() -> None:
         "current_year_total_energy": "astra_current_year_total_energy",
         "grid_price": "astra_grid_energy_price",
     }.items():
-        assert f"sensor.{statistics.SENSOR_OBJECT_IDS[channel]}" == f"sensor.{object_id}"
+        assert f"sensor.{descriptions[channel].key}" == f"sensor.{channel}"
+        assert (
+            astra_coordinator._statistic_id_for(object(), "meter_1a2b3c4d", channel)
+            == f"sensor.{object_id}"
+        )
 
 
 def test_unsmoothed_diagnostic_sensors_are_not_imported_to_recorder_statistics() -> None:
@@ -4115,6 +4444,152 @@ def test_deferred_recorder_fallback_total_sensors_remain_available() -> None:
     assert energy_sensor.available is True
     assert cost_sensor.available is True
     assert price_sensor.available is True
+
+
+def test_sensor_device_name_and_object_id_are_unique_per_meter() -> None:
+    def reading(meter_id, raw_meter_id):
+        return astra_api.AstraMeterReading(
+            meter_id=meter_id,
+            meter_name="Astra Energy Meter",
+            timestamp=dt.datetime(2026, 6, 20, 12, 0, tzinfo=dt.UTC),
+            power_w=None,
+            imported_kwh_total=1.0,
+            grid_kwh_total=1.0,
+            raw={"raw_meter_id": raw_meter_id},
+            raw_meter_id=raw_meter_id,
+        )
+
+    first_id = "meter_1a2b3c4d"
+    second_id = "meter_9f2c14e5"
+
+    single = types.SimpleNamespace(data={first_id: reading(first_id, "SN-A")}, api_status="ok")
+    pair = types.SimpleNamespace(
+        data={
+            first_id: reading(first_id, "SN-A"),
+            second_id: reading(second_id, "SN-B"),
+        },
+        api_status="ok",
+    )
+    descriptions = {d.key: d for d in astra_sensor.SENSOR_DESCRIPTIONS}
+
+    single_sensor = astra_sensor.AstraEnergySensor(
+        single, first_id, descriptions["imported_energy"]
+    )
+    first_sensor = astra_sensor.AstraEnergySensor(
+        pair, first_id, descriptions["imported_energy"]
+    )
+    second_sensor = astra_sensor.AstraEnergySensor(
+        pair, second_id, descriptions["imported_energy"]
+    )
+
+    # A single meter keeps the historical object id so existing entity ids and
+    # statistic ids do not move.
+    assert single_sensor._attr_suggested_object_id == "astra_grid_energy"
+    assert first_sensor._attr_suggested_object_id == "astra_grid_energy_2b3c4d"
+    assert second_sensor._attr_suggested_object_id == "astra_grid_energy_2c14e5"
+    assert first_sensor._attr_suggested_object_id != second_sensor._attr_suggested_object_id
+
+    # The name is derived from the meter id, because the provider serial is
+    # absent on recorder fallback readings and must not rename the device.
+    assert single_sensor.device_info["name"] == "Astra Energy Meter 2b3c4d"
+    assert first_sensor.device_info["name"] == "Astra Energy Meter 2b3c4d"
+    assert second_sensor.device_info["name"] == "Astra Energy Meter 2c14e5"
+    assert first_sensor.device_info["name"] != second_sensor.device_info["name"]
+    assert first_sensor.device_info["serial_number"] == "SN-A"
+    assert second_sensor.device_info["serial_number"] == "SN-B"
+
+
+def test_statistic_id_falls_back_to_the_historical_object_id(monkeypatch) -> None:
+    # Without an entity registry (this test environment) the historical id is
+    # the only safe answer; the registry lookup is exercised by Home Assistant.
+    assert (
+        astra_coordinator._statistic_id_for(object(), "meter_a", "imported_energy")
+        == "sensor.astra_grid_energy"
+    )
+
+
+def test_diagnostics_redact_credentials_written_into_the_status_dict() -> None:
+    """The status dict is published verbatim, so the URL inside it must be clean."""
+    coordinator = types.SimpleNamespace(
+        setup_state="ready",
+        last_update_success=True,
+        last_error=None,
+        api_status="ok",
+        response_class=None,
+        last_successful_source="browser_proxy",
+        last_successful_at=None,
+        deferred_failures=0,
+        deferred_backoff_until=None,
+        transient_failures=0,
+        web_session_status={"status": "disabled"},
+        browser_proxy_status={"status": "ok", "url": "http://proxy:secret@10.0.0.5:43104"},
+        data={},
+    )
+    entry = types.SimpleNamespace(
+        version=2,
+        minor_version=1,
+        data={},
+        options={},
+        runtime_data=coordinator,
+    )
+
+    payload = asyncio.run(astra_diagnostics.async_get_config_entry_diagnostics(None, entry))
+
+    # The redaction happens where the status is recorded; the diagnostics payload
+    # must not contain the raw value even if a caller stores it.
+    assert "secret" not in json.dumps(payload)
+
+
+def test_diagnostics_redact_proxy_credentials_and_report_setup_state() -> None:
+    raw_reading = astra_api.AstraMeterReading(
+        meter_id="meter_a",
+        meter_name="Astra Energy Meter",
+        timestamp=dt.datetime(2026, 6, 20, 12, 0, tzinfo=dt.UTC),
+        power_w=None,
+        imported_kwh_total=12.5,
+        grid_kwh_total=12.5,
+    )
+    coordinator = types.SimpleNamespace(
+        setup_state="ready",
+        last_update_success=True,
+        last_error=None,
+        api_status="ok",
+        response_class=None,
+        last_successful_source="mobile",
+        last_successful_at=dt.datetime(2026, 6, 20, 12, 0, tzinfo=dt.UTC),
+        deferred_failures=0,
+        deferred_backoff_until=None,
+        transient_failures=2,
+        web_session_status={"status": "disabled"},
+        browser_proxy_status={"status": "disabled"},
+        data={"meter_a": raw_reading},
+    )
+    entry = types.SimpleNamespace(
+        version=2,
+        minor_version=1,
+        data={
+            "username": "user@example.test",
+            "password": "secret",
+            "browser_proxy_url": "http://proxy:secret@10.0.0.5:43104",
+        },
+        options={
+            "browser_proxy_url": "http://proxy:secret@10.0.0.5:43104",
+            "poll_interval": 3600,
+        },
+        runtime_data=coordinator,
+    )
+
+    payload = asyncio.run(astra_diagnostics.async_get_config_entry_diagnostics(None, entry))
+    serialized = json.dumps(payload)
+
+    assert payload["entry"]["version"] == 2
+    assert payload["entry"]["minor_version"] == 1
+    assert payload["setup_state"] == "ready"
+    assert payload["transient_failures"] == 2
+    assert payload["entry"]["data"]["browser_proxy_url"] == "http://10.0.0.5:43104"
+    assert payload["entry"]["options"]["browser_proxy_url"] == "http://10.0.0.5:43104"
+    assert "secret" not in serialized
+    assert payload["entry"]["data"]["password"] == "**REDACTED**"
 
 
 def test_api_status_sensor_is_unavailable_before_first_update() -> None:
