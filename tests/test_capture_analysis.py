@@ -4508,6 +4508,15 @@ def test_statistic_id_falls_back_to_the_historical_object_id(monkeypatch) -> Non
     )
 
 
+def test_statistic_id_of_an_unregistered_second_meter_does_not_take_the_first_id() -> None:
+    assert (
+        astra_coordinator._statistic_id_for(
+            object(), "meter_1a2c14e5", "imported_energy", multi_meter=True
+        )
+        == "sensor.astra_grid_energy_2c14e5"
+    )
+
+
 def test_diagnostics_redact_credentials_written_into_the_status_dict() -> None:
     """The status dict is published verbatim, so the URL inside it must be clean."""
     coordinator = types.SimpleNamespace(

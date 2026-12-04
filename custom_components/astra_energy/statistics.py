@@ -832,11 +832,14 @@ async def async_backfill_statistics(  # pragma: no cover
         else None
     )
 
+    # Match AstraEnergySensor: the sensors take suffixed object ids when the
+    # coordinator has more than one meter, even if this history has only one.
+    multi_meter = len(coordinator.data or {}) > 1 or len(grouped) > 1
     for meter_id, meter_readings in grouped.items():
         if not meter_readings:
             continue
         for channel, channel_def in statistic_channels.items():
-            statistic_id = _statistic_id_for(hass, meter_id, channel)
+            statistic_id = _statistic_id_for(hass, meter_id, channel, multi_meter=multi_meter)
             metadata = StatisticMetaData(
                 has_sum=channel_def.has_sum,
                 mean_type=(
