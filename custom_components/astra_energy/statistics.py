@@ -836,7 +836,9 @@ async def async_backfill_statistics(  # pragma: no cover
         if not meter_readings:
             continue
         for channel, channel_def in statistic_channels.items():
-            statistic_id = _statistic_id_for(hass, meter_id, channel)
+            statistic_id = _statistic_id_for(
+                hass, meter_id, channel, multi_meter=len(grouped) > 1
+            )
             metadata = StatisticMetaData(
                 has_sum=channel_def.has_sum,
                 mean_type=(
