@@ -12,7 +12,7 @@ alpha.71; read their upgrade notes below before you update from alpha.67.
 
 ### Fixed
 
-- Backfill with more than one meter: a second meter whose sensors are not
+- Backfill with more than one meter (counted as the sensors count them): a second meter whose sensors are not
   registered yet no longer writes its statistics onto the first meter's
   statistic ids. It uses the `_<last 6 of meter id>` ids, as its sensors do.
 
